@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/wechaty/go-wechaty/wechaty"
+	"github.com/wechaty/go-wechaty/wechaty-puppet/schemas"
 	_interface "github.com/wechaty/go-wechaty/wechaty/interface"
 	"github.com/wechaty/go-wechaty/wechaty/user"
 
@@ -817,5 +818,158 @@ func TestColdStartCatchupSkipsMessageReadyStormAndEmitsLiveMessages(t *testing.T
 		}
 	case <-time.After(2 * time.Second):
 		t.Fatal("timed out waiting for live OnMessage after initial catch-up")
+	}
+}
+
+func TestSyncDeletedContactsRemovesContactAndEmitsRoomLeave(t *testing.T) {
+	kv := store.NewMemoryStore()
+	rtStore, err := runtimestore.New(kv)
+	if err != nil {
+		t.Fatal(err)
+	}
+	session := &fakeInventorySession{
+		fakeRuntime: newTestSession(),
+		initPages: []driver.InitContactPage{
+			{ContactSequence: 1, RoomSequence: 1, More: false, Usernames: []string{"alice", "bob", "room_del@chatroom", "room_keep@chatroom"}},
+		},
+		contacts: map[string]driver.SyncContact{
+			"alice":              {Username: "alice", Nickname: "Alice"},
+			"bob":                {Username: "bob", Nickname: "Bob"},
+			"room_del@chatroom":  {Username: "room_del@chatroom", Nickname: "Temp Room", ChatRoomOwner: "alice"},
+			"room_keep@chatroom": {Username: "room_keep@chatroom", Nickname: "Kept Room", ChatRoomOwner: "alice"},
+		},
+		rosters: map[string]driver.RoomRoster{
+			"room_del@chatroom": {
+				RoomID:           "room_del@chatroom",
+				Version:          1,
+				Owner:            "alice",
+				Members:          []driver.RoomMemberInfo{{Username: "alice", Nickname: "Alice"}, {Username: "wxid_synthetic", Nickname: "Bot"}},
+				FullMemberIDs:    []string{"alice", "wxid_synthetic"},
+				HasFullMemberIDs: true,
+			},
+			"room_keep@chatroom": {
+				RoomID:           "room_keep@chatroom",
+				Version:          1,
+				Owner:            "alice",
+				Members:          []driver.RoomMemberInfo{{Username: "alice", Nickname: "Alice"}, {Username: "wxid_synthetic", Nickname: "Bot"}},
+				FullMemberIDs:    []string{"alice", "wxid_synthetic"},
+				HasFullMemberIDs: true,
+			},
+		},
+	}
+
+	p, err := newWithDriver(Options{
+		SyncInterval:      5 * time.Millisecond,
+		HeartbeatInterval: time.Millisecond,
+	}, driverConfig{account: session, runtimeStore: rtStore})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	leaveCh := make(chan *schemas.EventRoomLeavePayload, 2)
+	msgCh := make(chan string, 4)
+	p.On(schemas.PuppetEventNameRoomLeave, func(args ...interface{}) {
+		leaveCh <- args[0].(*schemas.EventRoomLeavePayload)
+	})
+	p.On(schemas.PuppetEventNameMessage, func(args ...interface{}) {
+		msgCh <- args[0].(*schemas.EventMessagePayload).MessageId
+	})
+
+	if err := p.Start(); err != nil {
+		t.Fatal(err)
+	}
+	defer p.Stop()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	if err := p.WaitInitialSync(ctx); err != nil {
+		t.Fatalf("WaitInitialSync: %v", err)
+	}
+
+	session.invMu.Lock()
+	session.syncQueue = append(session.syncQueue, driver.SyncBatch{
+		Cursor:          driver.SyncCursor("c2"),
+		DeletedContacts: []string{"bob", "room_del@chatroom"},
+		Messages: []driver.SyncMessage{
+			{
+				Peer:            "alice",
+				SenderID:        syncString("alice"),
+				ServerMessageID: syncString("9501"),
+				Type:            1,
+				Text:            syncString("after-delete"),
+				CreatedAt:       time.Unix(1700000200, 0),
+				DedupeKey:       "after-del-1",
+			},
+		},
+	})
+	session.invMu.Unlock()
+
+	var leavePayload *schemas.EventRoomLeavePayload
+	select {
+	case leavePayload = <-leaveCh:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for room-leave event on DeletedContacts")
+	}
+	select {
+	case <-msgCh:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for sentinel message after persistRuntimeState")
+	}
+
+	if leavePayload.RoomId != "room_del@chatroom" {
+		t.Fatalf("RoomLeave RoomId = %q, want room_del@chatroom", leavePayload.RoomId)
+	}
+	var sawSelf bool
+	for _, id := range leavePayload.RemoveeIdList {
+		if id == "wxid_synthetic" {
+			sawSelf = true
+			break
+		}
+	}
+	if !sawSelf {
+		t.Fatalf("RoomLeave RemoveeIdList = %v, want wxid_synthetic", leavePayload.RemoveeIdList)
+	}
+
+	if _, ok := p.inventory.contact("bob"); ok {
+		t.Fatal("expected bob removed from p.inventory")
+	}
+	contacts, err := p.ContactList()
+	if err != nil {
+		t.Fatalf("ContactList: %v", err)
+	}
+	for _, id := range contacts {
+		if id == "bob" {
+			t.Fatalf("expected bob removed from ContactList(), got %v", contacts)
+		}
+	}
+	rooms, err := p.RoomList()
+	if err != nil {
+		t.Fatalf("RoomList: %v", err)
+	}
+	var sawKeepRoom bool
+	for _, id := range rooms {
+		if id == "room_del@chatroom" {
+			t.Fatalf("expected room_del@chatroom removed from RoomList(), got %v", rooms)
+		}
+		if id == "room_keep@chatroom" {
+			sawKeepRoom = true
+		}
+	}
+	if !sawKeepRoom {
+		t.Fatalf("expected room_keep@chatroom to remain in RoomList(), got %v", rooms)
+	}
+
+	snap, err := rtStore.LoadRuntimeState(context.Background(), "wxid_synthetic")
+	if err != nil {
+		t.Fatalf("LoadRuntimeState: %v", err)
+	}
+	if snap == nil {
+		t.Fatal("LoadRuntimeState returned nil snapshot")
+	}
+	if _, ok := snap.Contacts["bob"]; ok {
+		t.Fatalf("expected bob deleted from persisted RuntimeState, got %+v", snap.Contacts)
+	}
+	if _, ok := snap.Rooms["room_del@chatroom"]; ok {
+		t.Fatalf("expected room_del@chatroom deleted from persisted RuntimeState, got %+v", snap.Rooms)
 	}
 }

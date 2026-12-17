@@ -230,7 +230,11 @@ func newPuppetLinuxWithContext(ctx context.Context, opts Options, cfg driverConf
 						opts.OnRecoveryEvent(RecoveryEvent{Stage: ev.Stage, Message: ev.Message, Err: ev.Err})
 					}
 				}
-				session, method, recErr := credential.RecoverSession(recCtx, loginClient, creds, state, accountOpts, opts.ComputerName, onEv)
+				recoverFn := cfg.recoverSession
+				if recoverFn == nil {
+					recoverFn = credential.RecoverSession
+				}
+				session, method, recErr := recoverFn(recCtx, loginClient, creds, state, accountOpts, opts.ComputerName, onEv)
 				recCancel()
 				if recErr == nil {
 					recoveredSession = session

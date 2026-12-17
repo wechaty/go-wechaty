@@ -20,6 +20,19 @@ type RecoveryEvent struct {
 	Err     error
 }
 
+type loginDriver interface {
+	RenewSession(ctx context.Context, state *client.AccountState, computerName string) (*client.AccountState, error)
+	StartSavedDeviceLogin(ctx context.Context, state *client.AccountState, computerName string) (*client.LoginAttempt, error)
+	PollLogin(ctx context.Context, attempt *client.LoginAttempt) (client.LoginStatus, error)
+	CompleteLogin(ctx context.Context, attempt *client.LoginAttempt) (*client.AccountState, error)
+}
+
+type recoveryHooks struct {
+	login     loginDriver
+	check     func(ctx context.Context, state *client.AccountState, options client.AccountOptions) (*client.AccountState, error)
+	pollDelay time.Duration
+}
+
 // RecoverSession tries, in order:
 //  1. Saved-token AutoAuth (RenewSession),
 //  2. Direct authenticated NewSync session check (without advancing the cursor),
@@ -35,10 +48,36 @@ func RecoverSession(
 	computerName string,
 	onEvent func(RecoveryEvent),
 ) (driver.AccountSession, string, error) {
+	var login loginDriver
+	if loginClient != nil {
+		login = loginClient
+	}
+	return recoverSession(ctx, recoveryHooks{
+		login:     login,
+		check:     checkSession,
+		pollDelay: savedDevicePollDelay,
+	}, creds, state, options, computerName, onEvent)
+}
+
+func recoverSession(
+	ctx context.Context,
+	hooks recoveryHooks,
+	creds *Store,
+	state *client.AccountState,
+	options client.AccountOptions,
+	computerName string,
+	onEvent func(RecoveryEvent),
+) (driver.AccountSession, string, error) {
 	if state == nil {
 		return nil, "", errors.New("credential: nil account state")
 	}
 	defer state.Zero()
+	if hooks.check == nil {
+		hooks.check = checkSession
+	}
+	if hooks.pollDelay <= 0 {
+		hooks.pollDelay = savedDevicePollDelay
+	}
 	emit := func(stage, msg string, err error) {
 		if onEvent != nil {
 			onEvent(RecoveryEvent{Stage: stage, Message: msg, Err: err})
@@ -46,8 +85,8 @@ func RecoverSession(
 	}
 	var errs []error
 
-	if len(state.AutoAuthKey) != 0 {
-		renewed, err := loginClient.RenewSession(ctx, state, computerName)
+	if len(state.AutoAuthKey) != 0 && hooks.login != nil {
+		renewed, err := hooks.login.RenewSession(ctx, state, computerName)
 		if err == nil {
 			session, err := PersistAndOpenSession(creds, renewed, options)
 			if err == nil {
@@ -62,7 +101,7 @@ func RecoverSession(
 		}
 	}
 
-	refreshed, err := checkSession(ctx, state, options)
+	refreshed, err := hooks.check(ctx, state, options)
 	if err == nil {
 		session, err := PersistAndOpenSession(creds, refreshed, options)
 		if err == nil {
@@ -76,8 +115,8 @@ func RecoverSession(
 		emit("session", "direct session check failed", err)
 	}
 
-	if len(state.AutoAuthKey) != 0 {
-		next, err := savedDeviceLogin(ctx, loginClient, state, computerName, emit)
+	if len(state.AutoAuthKey) != 0 && hooks.login != nil {
+		next, err := savedDeviceLogin(ctx, hooks.login, state, computerName, hooks.pollDelay, emit)
 		if err == nil {
 			session, err := PersistAndOpenSession(creds, next, options)
 			if err == nil {
@@ -160,19 +199,26 @@ func checkSession(ctx context.Context, state *client.AccountState, options clien
 
 func savedDeviceLogin(
 	ctx context.Context,
-	loginClient *client.LoginClient,
+	login loginDriver,
 	state *client.AccountState,
 	computerName string,
+	pollDelay time.Duration,
 	emit func(stage, msg string, err error),
 ) (*client.AccountState, error) {
-	attempt, err := loginClient.StartSavedDeviceLogin(ctx, state, computerName)
+	attempt, err := login.StartSavedDeviceLogin(ctx, state, computerName)
 	if err != nil {
 		return nil, err
 	}
 	defer attempt.Zero()
+	if emit == nil {
+		emit = func(string, string, error) {}
+	}
 	emit("saved-device", "confirm saved-device login on phone", nil)
 	last := client.LoginPending
-	ticker := time.NewTicker(savedDevicePollDelay)
+	if pollDelay <= 0 {
+		pollDelay = savedDevicePollDelay
+	}
+	ticker := time.NewTicker(pollDelay)
 	defer ticker.Stop()
 	for {
 		select {
@@ -180,7 +226,7 @@ func savedDeviceLogin(
 			return nil, ctx.Err()
 		case <-ticker.C:
 		}
-		status, err := loginClient.PollLogin(ctx, attempt)
+		status, err := login.PollLogin(ctx, attempt)
 		if err != nil {
 			return nil, err
 		}
@@ -190,7 +236,7 @@ func savedDeviceLogin(
 				emit("saved-device", "phone approval in progress", nil)
 			}
 		case client.LoginApproved:
-			next, err := loginClient.CompleteLogin(ctx, attempt)
+			next, err := login.CompleteLogin(ctx, attempt)
 			if err != nil {
 				return nil, err
 			}

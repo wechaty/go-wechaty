@@ -9,8 +9,10 @@ import (
 	"net/http"
 	"time"
 
+	"github.com/wechaty/go-wechaty/wechaty-puppet-linux/internal/client"
 	"github.com/wechaty/go-wechaty/wechaty-puppet-linux/internal/driver"
 	"github.com/wechaty/go-wechaty/wechaty-puppet-linux/internal/model"
+	"github.com/wechaty/go-wechaty/wechaty-puppet-linux/internal/storage/credential"
 	internalstore "github.com/wechaty/go-wechaty/wechaty-puppet-linux/internal/store"
 )
 
@@ -149,10 +151,13 @@ type Options struct {
 	OnQRCode func(png []byte)
 }
 
+type recoverSessionFunc func(context.Context, *client.LoginClient, *credential.Store, *client.AccountState, client.AccountOptions, string, func(credential.RecoveryEvent)) (driver.AccountSession, string, error)
+
 type driverConfig struct {
 	login                driver.LoginService
 	account              driver.AccountSession
 	profile              model.ProfileReader
 	runtimeStore         driver.RuntimeStateStore
+	recoverSession       recoverSessionFunc
 	requireExternalLogin bool
 }

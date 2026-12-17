@@ -2,6 +2,7 @@ package puppetlinux
 
 import (
 	"errors"
+	"fmt"
 	"testing"
 	"time"
 
@@ -185,5 +186,81 @@ func TestFriendshipAcceptExpiredAndNoRuntime(t *testing.T) {
 	p.friendMu.Unlock()
 	if err := p.FriendshipAccept("friendship:test"); !errors.Is(err, ErrUnsupported) {
 		t.Fatalf("no runtime = %v", err)
+	}
+}
+
+func TestFriendRequestPruningAndCapacityEviction(t *testing.T) {
+	runtime := &fakeRuntime{}
+	p, err := newWithDriver(Options{DisableSync: true}, driverConfig{account: runtime})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	p.friendMu.Lock()
+	p.friendRequests["friendship:expired"] = incomingFriendRequest{
+		id:        "friendship:expired",
+		contactID: "expired_user",
+		ticket:    "ticket-expired",
+		scene:     3,
+		received:  time.Now().Add(-2 * friendRequestTTL),
+	}
+	p.friendRequestByContact["expired_user"] = "friendship:expired"
+	p.friendMu.Unlock()
+
+	sendReq := func(i int) {
+		user := fmt.Sprintf("user_%02d", i)
+		text := fmt.Sprintf(`<msg fromusername="%s" encryptusername="%s@stranger" opcode="1" scene="3" ticket="ticket-%s" content="hi %s"/>`, user, user, user, user)
+		p.handleSyncMessage(driver.SyncMessage{
+			Peer:      user,
+			SenderID:  syncString(user),
+			Outgoing:  false,
+			Type:      37,
+			Text:      &text,
+			CreatedAt: time.Unix(1700001000+int64(i), 0),
+			DedupeKey: "server:" + user + ":37",
+		})
+	}
+
+	// Send user_00 first and sleep briefly so its received timestamp is strictly oldest.
+	sendReq(0)
+	time.Sleep(2 * time.Millisecond)
+
+	p.friendMu.Lock()
+	if _, ok := p.friendRequests["friendship:expired"]; ok {
+		p.friendMu.Unlock()
+		t.Fatal("expected expired friend request to be pruned")
+	}
+	if _, ok := p.friendRequestByContact["expired_user"]; ok {
+		p.friendMu.Unlock()
+		t.Fatal("expected expired contact index to be pruned")
+	}
+	p.friendMu.Unlock()
+
+	for i := 1; i <= maxFriendRequests; i++ {
+		sendReq(i)
+	}
+
+	p.friendMu.Lock()
+	gotLen := len(p.friendRequests)
+	_, oldestPresent := p.friendRequestByContact["user_00"]
+	_, secondPresent := p.friendRequestByContact["user_01"]
+	_, newestPresent := p.friendRequestByContact[fmt.Sprintf("user_%02d", maxFriendRequests)]
+	p.friendMu.Unlock()
+
+	if gotLen != maxFriendRequests {
+		t.Fatalf("len(friendRequests) = %d, want %d", gotLen, maxFriendRequests)
+	}
+	if oldestPresent {
+		t.Fatal("expected oldest request user_00 to be evicted")
+	}
+	if !secondPresent || !newestPresent {
+		t.Fatalf("expected user_01=%v and user_%02d=%v to remain", secondPresent, maxFriendRequests, newestPresent)
+	}
+
+	if err := p.FriendshipAccept("user_00"); !errors.Is(err, ErrFriendRequestMissing) {
+		t.Fatalf("accept evicted user_00 = %v, want ErrFriendRequestMissing", err)
+	}
+	if err := p.FriendshipAccept("user_01"); err != nil {
+		t.Fatalf("accept retained user_01 = %v", err)
 	}
 }
