@@ -23,6 +23,7 @@ golint:
 	~/go/bin/golint wechaty
 	~/go/bin/golint wechaty-puppet
 	~/go/bin/golint wechaty-puppet-service
+	~/go/bin/golint wechaty-puppet-linux
 
 .PHONY: install
 install:

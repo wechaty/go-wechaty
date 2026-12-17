@@ -6,3 +6,8 @@ The Wechaty Organization (https://github.com/wechaty).
 
 This software contains code derived from the Stackoverflow,
 including various modifications by GitHub.
+
+The wechaty-puppet-linux package includes portions derived from
+MIT-licensed works (thisnick/agent-wechat, Citizen Lab wechat-security-report
+test vectors, and skip2/go-qrcode test fixtures) and uses golang.org/x/image
+(BSD-3-Clause); see wechaty-puppet-linux/THIRD_PARTY_NOTICES.md for details.
