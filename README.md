@@ -68,6 +68,10 @@ func main() {
 }
 ```
 
+### Pure-Go Linux Puppet (`wechaty-puppet-linux`)
+
+`go-wechaty` also provides [`wechaty-puppet-linux`](wechaty-puppet-linux/README.md), a pure-Go (`CGO_ENABLED=0`) native Linux WeChat protocol puppet that works directly without an external gRPC gateway. See [`examples/linux-bot/main.go`](examples/linux-bot/main.go) for a runnable example.
+
 ## Requirements
 
 1. Go 1.18+
